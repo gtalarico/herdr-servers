@@ -13,19 +13,19 @@ command = ["python3", "herdr_servers.py", "watch", "--daemon"]
 # [[startup]] only runs when the Herdr server starts. These hooks restart the watcher
 # if it died; `ensure` is a cheap no-op while it is up.
 [[events]]
-event = "workspace.focused"
+on = "workspace.focused"
 command = ["python3", "herdr_servers.py", "ensure"]
 
 [[events]]
-event = "tab.focused"
+on = "tab.focused"
 command = ["python3", "herdr_servers.py", "ensure"]
 
 [[events]]
-event = "pane.created"
+on = "pane.created"
 command = ["python3", "herdr_servers.py", "ensure"]
 
 [[events]]
-event = "pane.agent_detected"
+on = "pane.agent_detected"
 command = ["python3", "herdr_servers.py", "ensure"]
 
 [[actions]]

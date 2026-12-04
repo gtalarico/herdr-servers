@@ -1,0 +1,74 @@
+id = "herdr-servers"
+name = "herdr-servers"
+version = "0.2.0"
+description = "See which pane owns every listening port, find orphaned dev servers, kill them safely."
+min_herdr_version = "0.9.0"
+platforms = ["macos", "linux"]
+
+# Commands run without a shell, from the plugin root.
+
+[[startup]]
+command = ["python3", "herdr_servers.py", "watch", "--daemon"]
+
+# [[startup]] only runs when the Herdr server starts. These hooks restart the watcher
+# if it died; `ensure` is a cheap no-op while it is up.
+[[events]]
+event = "workspace.focused"
+command = ["python3", "herdr_servers.py", "ensure"]
+
+[[events]]
+event = "tab.focused"
+command = ["python3", "herdr_servers.py", "ensure"]
+
+[[events]]
+event = "pane.created"
+command = ["python3", "herdr_servers.py", "ensure"]
+
+[[events]]
+event = "pane.agent_detected"
+command = ["python3", "herdr_servers.py", "ensure"]
+
+[[actions]]
+id = "open"
+title = "Servers: open panel"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_servers.py", "open", "--placement", "split", "--direction", "right"]
+
+[[actions]]
+id = "popup"
+title = "Servers: open panel as popup"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_servers.py", "open", "--placement", "popup"]
+
+[[actions]]
+id = "machine"
+title = "Servers: all ports on this machine"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_servers.py", "open", "--entrypoint", "machine", "--placement", "popup", "--width", "94%", "--height", "85%"]
+
+[[actions]]
+id = "start-watcher"
+title = "Servers: start sidebar watcher"
+contexts = ["global"]
+command = ["python3", "herdr_servers.py", "ensure"]
+
+[[actions]]
+id = "stop-watcher"
+title = "Servers: stop sidebar watcher"
+contexts = ["global"]
+command = ["python3", "herdr_servers.py", "stop"]
+
+# width/height are only valid for popups; `plugin link` rejects them on a split.
+[[panes]]
+id = "panel"
+title = "Servers"
+placement = "split"
+command = ["python3", "herdr_servers.py", "ui"]
+
+[[panes]]
+id = "machine"
+title = "Ports"
+placement = "popup"
+width = "94%"
+height = "85%"
+command = ["python3", "herdr_servers.py", "ui", "--machine"]

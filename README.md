@@ -18,8 +18,11 @@ Works on macOS and Linux.
 ## Install
 
 ```bash
-herdr plugin link /path/to/herdr-servers
+herdr plugin install gtalarico/herdr-servers
 ```
+
+Pin a release with `--ref v0.2.0`; `herdr plugin update` keeps that ref. To work on the
+plugin from a local checkout instead, run `herdr plugin link /path/to/herdr-servers`.
 
 The sidebar watcher starts with the Herdr server and restarts itself whenever you focus a
 space or tab or create a pane.
@@ -140,3 +143,7 @@ then close the pane.
   orphans.
 - Only your own processes' environments are readable.
 - A scan takes about 2s, nearly all of it `lsof`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

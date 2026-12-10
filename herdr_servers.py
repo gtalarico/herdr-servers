@@ -54,7 +54,8 @@ ARG_HINTS = (("python", ("uvicorn", "gunicorn", "flask", "django", "manage.py", 
 DAEMON_RUNTIMES = {"postgres", "redis", "mysql", "mongo", "nginx", "caddy"}
 RANK = {"herdr": 0, "orphan": 1, "dev": 2, "docker": 3, "service": 4, "agent": 5, "app": 6,
         "system": 7}
-USEFUL = {"herdr", "orphan", "dev", "docker", "service"}
+# Default `useful` origins; config.toml [useful] origins overrides it.
+USEFUL = ("herdr", "orphan", "dev", "docker", "service")
 STATUS_ORDER = {"live": 0, "orphan": 1, "external": 2}
 EXPOSURE_ORDER = {"local": 0, "lan": 1, "any": 2}
 
@@ -80,6 +81,183 @@ def state_dir() -> str:
         d = os.path.join(base, SOURCE)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+# --------------------------------------------------------------------------- config
+
+CONFIG_TEMPLATE = """\
+# herdr-servers config. Changes apply on the next scan; no restart needed.
+
+[useful]
+# Origins the `useful` filter shows. All origins:
+#   herdr orphan dev docker service agent app system
+origins = ["herdr", "orphan", "dev", "docker", "service"]
+
+# Always / never count as useful, whatever the origin. Strings are process names
+# (as in the NAME column, case-insensitive); numbers are ports. `never` wins.
+always = []   # e.g. ["ollama", "ngrok", 11434]
+never = []    # e.g. ["Spotify", "Figma", 7000]
+"""
+
+
+def config_dir() -> str:
+    d = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+    if d:
+        return d
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    return os.path.join(base, "herdr", "plugins", "config", SOURCE)
+
+
+def config_path() -> str:
+    return os.path.join(config_dir(), "config.toml")
+
+
+def _strip_comment(line: str) -> str:
+    in_str = False
+    for i, c in enumerate(line):
+        if c == '"' and (i == 0 or line[i - 1] != "\\"):
+            in_str = not in_str
+        elif c == "#" and not in_str:
+            return line[:i]
+    return line
+
+
+def mini_toml(text: str) -> dict:
+    """The TOML subset this config uses, for Pythons without tomllib (< 3.11): [tables],
+    and key = string | integer | boolean | array of those (arrays may span lines)."""
+    out: dict = {}
+    table = out
+    pending = ""
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw).strip()
+        if pending:
+            line = pending + " " + line
+            pending = ""
+        if not line:
+            continue
+        if line.startswith("[") and "=" not in line:
+            name = line.strip("[] ")
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(f"line {n}: unsupported table header {line!r}")
+            table = out.setdefault(name, {})
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise ValueError(f"line {n}: expected key = value")
+        value = value.strip()
+        if value.count("[") > value.count("]"):
+            pending = line
+            continue
+        value = re.sub(r",\s*]", "]", value)  # TOML allows a trailing comma, JSON doesn't
+        try:
+            table[key.strip()] = json.loads(value)
+        except ValueError:
+            raise ValueError(f"line {n}: can't read value {value!r}") from None
+    if pending:
+        raise ValueError("unterminated array")
+    return out
+
+
+def parse_toml(text: str) -> dict:
+    try:
+        import tomllib
+    except ImportError:
+        return mini_toml(text)
+    return tomllib.loads(text)
+
+
+@dataclass
+class Config:
+    origins: Tuple[str, ...] = USEFUL
+    always_names: frozenset = frozenset()
+    always_ports: frozenset = frozenset()
+    never_names: frozenset = frozenset()
+    never_ports: frozenset = frozenset()
+    path: str = ""
+    exists: bool = False
+    error: str = ""
+
+
+def config_from(data: dict, path: str = "") -> Config:
+    """Validate a parsed config. Problems are collected in .error; valid parts still apply."""
+    cfg = Config(path=path, exists=True)
+    errors: List[str] = []
+    useful = data.get("useful", {})
+    for k in set(data) - {"useful"}:
+        errors.append(f"unknown section [{k}]")
+    if not isinstance(useful, dict):
+        useful = {}
+        errors.append("[useful] must be a table")
+    for k in set(useful) - {"origins", "always", "never"}:
+        errors.append(f"unknown key useful.{k}")
+    if "origins" in useful:
+        origins = useful["origins"]
+        bad = [o for o in origins if o not in RANK] if isinstance(origins, list) else [origins]
+        if bad:
+            errors.append(f"useful.origins: unknown {bad}; known: {' '.join(RANK)}")
+        if isinstance(origins, list):
+            cfg.origins = tuple(o for o in origins if o in RANK)
+    for key in ("always", "never"):
+        items = useful.get(key, [])
+        if not isinstance(items, list):
+            errors.append(f"useful.{key} must be a list")
+            continue
+        names = frozenset(i.lower() for i in items if isinstance(i, str))
+        ports = frozenset(i for i in items if isinstance(i, int) and not isinstance(i, bool))
+        if len(names) + len(ports) != len(set(map(str, items))):
+            errors.append(f"useful.{key}: entries must be process names or port numbers")
+        setattr(cfg, f"{key}_names", names)
+        setattr(cfg, f"{key}_ports", ports)
+    cfg.error = "; ".join(errors)
+    return cfg
+
+
+_CONFIG: dict = {"key": None, "cfg": Config(), "checked": 0.0}
+
+
+def load_config() -> Config:
+    """The current config, re-read when the file changes (checked at most once a second)."""
+    now = time.time()
+    if now - _CONFIG["checked"] < 1.0 and _CONFIG["key"] is not None:
+        return _CONFIG["cfg"]
+    _CONFIG["checked"] = now
+    path = config_path()
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (path, None, None)
+    if key == _CONFIG["key"]:
+        return _CONFIG["cfg"]
+    if key[1] is None:
+        cfg = Config(path=path)
+    else:
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = config_from(parse_toml(f.read()), path)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            cfg = Config(path=path, exists=True, error=f"can't read config: {e}")
+    _CONFIG["key"], _CONFIG["cfg"] = key, cfg
+    return cfg
+
+
+def useful_verdict(s: "Server", cfg: Optional[Config] = None) -> Tuple[bool, str]:
+    """Is this server `useful`, and why. never > always > origins."""
+    cfg = cfg or load_config()
+    name = s.name.lower()
+    if name in cfg.never_names:
+        return False, f"config never: {s.name}"
+    hit = [p for p in s.ports if p in cfg.never_ports]
+    if hit:
+        return False, f"config never: port {hit[0]}"
+    if name in cfg.always_names:
+        return True, f"config always: {s.name}"
+    hit = [p for p in s.ports if p in cfg.always_ports]
+    if hit:
+        return True, f"config always: port {hit[0]}"
+    if s.origin in cfg.origins:
+        return True, f"origin {s.origin} is useful"
+    return False, f"origin {s.origin} is not in useful.origins"
 
 
 def socket_path() -> str:
@@ -579,6 +757,13 @@ def classify(s: Server, docker: Dict[int, Tuple[str, str]]) -> None:
         s.origin, s.why = "service", "background process with no interactive ancestor"
 
 
+def is_vm_forwarder(cmd: str) -> bool:
+    """Docker Desktop, OrbStack, colima & co. Only argv0 is checked: a dev server whose
+    project path happens to contain "lima" must not match."""
+    argv0 = cmd.split()[0] if cmd.strip() else ""
+    return any(m in argv0 for m in DOCKER_MARKERS)
+
+
 def build_servers(rows: List[dict], cwds: Dict[int, str], procs: Dict[int, dict],
                   snap: Snap, shells: Dict[int, str], docker: Dict[int, Tuple[str, str]],
                   include_external: bool) -> List[Server]:
@@ -604,11 +789,15 @@ def build_servers(rows: List[dict], cwds: Dict[int, str], procs: Dict[int, dict]
         pane_id = shells.get(pid) or w["pane"]
         if pane_id and pane_id in snap.panes:
             s.status, s.via, s.pane_id = "live", "ancestry", pane_id
+        elif env.get("pane") and is_vm_forwarder(cmd):
+            # Docker Desktop/OrbStack/colima inherit the env of whatever pane started them,
+            # but they forward ports for every container on the machine.
+            s.note = "container port forwarder started from a herdr pane"
+        elif env.get("pane") and "/Applications/" in cmd:
+            s.note = "GUI app launched from a herdr pane"
         elif env.get("pane") and env["pane"] in snap.panes:
             s.status, s.via, s.pane_id = "live", "env", env["pane"]
             s.note = "attributed via HERDR_PANE_ID"
-        elif env.get("pane") and "/Applications/" in cmd:
-            s.note = "GUI app launched from a herdr pane"
         elif env.get("pane"):
             s.status = "orphan"
             s.pane_id, s.tab_id, s.workspace_id = env["pane"], env.get("tab", ""), \
@@ -989,6 +1178,63 @@ def init_colors():
         pass
 
 
+# Content inset inside the popup border: rows top/bottom, columns left/right.
+PAD_Y, PAD_X = 1, 2
+
+
+def content_area(stdscr):
+    """A padded sub-window to draw into. It shares stdscr's cells, so stdscr.erase() and
+    stdscr.refresh() still cover it."""
+    h, w = stdscr.getmaxyx()
+    if h <= 2 * PAD_Y + 4 or w <= 2 * PAD_X + 20:
+        return stdscr  # too small to spare the padding
+    return stdscr.derwin(h - 2 * PAD_Y, w - 2 * PAD_X, PAD_Y, PAD_X)
+
+
+def draw_filter_tabs(win, flt: int, counts: Dict[str, int]) -> int:
+    """A tab bar on rows 0-1:
+
+         1 useful 8    2 herdr 7    3 orphans 0    4 all 28
+        ━━━━━━━━━━━━━━──────────────────────────────────────
+
+    The digit (its shortcut) is cyan; the active tab is bold over a heavy cyan bar, the
+    others dim over a thin rule. Returns the x after the last tab."""
+    import curses
+    w = win.getmaxyx()[1]
+    put(win, 1, 0, "─" * w, curses.A_DIM)
+    x = 0
+    for i, f in enumerate(FILTERS):
+        active = i == flt
+        label = f"{f} {counts[f]}"
+        tab_w = len(label) + 4  # " 1 " + label + " "
+        put(win, 0, x + 1, str(i + 1), cp(C_CYAN) | curses.A_BOLD)
+        put(win, 0, x + 3, label, curses.A_BOLD if active else curses.A_DIM)
+        if active:
+            put(win, 1, x, "━" * tab_w, cp(C_CYAN) | curses.A_BOLD)
+        x += tab_w + 1
+    return x
+
+
+def draw_footer(win, conf: "Confirm", keys: List[Tuple[str, str]]) -> None:
+    """Bottom two rows: a status line (y/N prompt or the last message) above a help line
+    of `key description` pairs. The help line is always shown."""
+    import curses
+    h, w = win.getmaxyx()
+    status = conf.status()
+    if status:
+        put(win, h - 2, 0, status[0], status[1])
+    x = 0
+    for key, desc in keys:
+        if x + len(key) + 1 + len(desc) >= w:
+            break
+        put(win, h - 1, x, key, cp(C_CYAN) | curses.A_BOLD)
+        put(win, h - 1, x + len(key) + 1, desc, curses.A_DIM)
+        x += len(key) + 1 + len(desc) + 3
+
+
+FOOTER_ROWS = 2
+
+
 class Confirm:
     """y/N prompt living in the footer. Any key other than y cancels."""
 
@@ -1015,6 +1261,15 @@ class Confirm:
             self.say("cancelled")
         return True
 
+    def status(self) -> Optional[Tuple[str, int]]:
+        """The pending prompt or a recent message, for a status line of its own."""
+        import curses
+        if self.prompt:
+            return self.prompt, curses.A_REVERSE | curses.A_BOLD
+        if self.msg and time.time() - self.msg_at < 6:
+            return self.msg, curses.A_BOLD
+        return None
+
     def footer(self, help_text: str) -> Tuple[str, int]:
         import curses
         if self.prompt:
@@ -1035,6 +1290,9 @@ def kill_refusal(pid: int, cmd: str) -> str:
         return "refusing to kill a pane shell"
     if is_system_cmd(cmd):
         return "refusing to kill a system binary"
+    if is_vm_forwarder(cmd):
+        # Docker Desktop/OrbStack/colima serve every container: signalling them stops all.
+        return "refusing to signal the container runtime (it serves every container)"
     return ""
 
 
@@ -1237,6 +1495,9 @@ def tree_view(stdscr, pid: int, title: str) -> None:
 def server_kill_prompt(conf: Confirm, scanner: Scanner, s: Server, hard: bool) -> None:
     why = kill_refusal(s.pid, s.cmd)
     if why:
+        if is_vm_forwarder(s.cmd):
+            why = "won't stop Docker itself; stop one container from the Ports view " \
+                  "(machine action)"
         conf.say(why)
         return
     sig = signal.SIGKILL if hard else signal.SIGTERM
@@ -1248,90 +1509,186 @@ def server_kill_prompt(conf: Confirm, scanner: Scanner, s: Server, hard: bool) -
     conf.ask(f"{signal.Signals(sig).name} {s.name} pid {s.pid} ({ports})?", act)
 
 
+# ----- servers panel table
+
+# (header, attr kind); widths are computed per frame by panel_widths().
+PANEL_COLS = (("NAME", "name"), ("PROCESS", "cmd"), ("PORT", "port"), ("PID", "pid"),
+              ("SPACE", "space"), ("TAB", "tab"), ("PATH", "path"))
+
+
+def short_cmd(cmd: str) -> str:
+    """The command with absolute paths cut to their basename: `node …/vite --port 5173`."""
+    out = []
+    for tok in cmd.split():
+        if tok.startswith("/") and "/" in tok[1:]:
+            tok = "…/" + os.path.basename(tok.rstrip("/"))
+        out.append(tok)
+    return " ".join(out)
+
+
+PROC_LEVELS = ("name", "short", "full")
+PANEL_GAP = 2  # spaces between columns
+
+
+def panel_widths(servers: List[Server], w: int, level: str = "short") -> List[int]:
+    name_w = max([4] + [len(s.name) for s in servers])
+    port_w = max([4] + [len(" ".join(f":{p}" for p in s.ports)) for s in servers])
+    pid_w = max([3] + [len(str(s.pid)) for s in servers])
+    space_w = max([5] + [len(panel_space(s)) for s in servers])
+    tab_w = max([3] + [len(panel_tab(s)) for s in servers])
+    name_w, port_w = min(name_w, 14), min(port_w, 18)
+    space_w, tab_w = min(space_w, 18), min(tab_w, 24)
+    gaps = PANEL_GAP * (6 if level != "name" else 5)  # between each shown column
+    fixed = name_w + port_w + pid_w + space_w + tab_w + gaps
+    rest = max(20, w - fixed)
+    share = {"name": 0, "short": 11, "full": 15}[level]  # twentieths of the free width
+    cmd_w = max(12, rest * share // 20) if share else 0
+    return [name_w, cmd_w, port_w, pid_w, space_w, tab_w, max(8, rest - cmd_w)]
+
+
+def panel_detail_lines(s: Server) -> List[Tuple[str, str]]:
+    """(text, tone) lines for the expanded row; tone is "dim" or "warn"."""
+    lines = [("cmd    " + s.cmd, "dim"),
+             ("path   " + (s.cwd or "?"), "dim"),
+             ("chain  " + " ← ".join([f"{s.name}({s.pid})"] + s.chain), "dim")]
+    info = f"origin {s.origin}: {s.why}" if s.origin else "origin ?"
+    info += f"   up {fmt_uptime(s.uptime)}   bind {s.exposure}"
+    lines.append((info, "warn" if s.status == "orphan" else "dim"))
+    ok, why = useful_verdict(s)
+    lines.append((f"useful {'yes' if ok else 'no'} ({why})", "dim"))
+    if s.status == "live":
+        pane = f"pane   {s.workspace} › {s.tab} › {s.pane or s.pane_id}"
+        if s.pane_agent:
+            pane += f"  [{s.pane_agent}]"
+        if s.spawned_by and s.spawned_by != s.pane_agent:
+            pane += f"  spawned by {s.spawned_by}"
+        lines.append((pane, "dim"))
+    elif s.note:
+        lines.append(("note   " + s.note, "warn" if s.status == "orphan" else "dim"))
+    if s.containers:
+        lines.append(("docker " + ", ".join(s.containers), "dim"))
+    return lines
+
+
+def panel_space(s: Server) -> str:
+    if s.status == "live":
+        return s.workspace or s.workspace_id or "?"
+    if s.status == "orphan":
+        return "⚠ " + (s.workspace or s.workspace_id or "orphan")
+    return f"({s.origin})" if s.origin else "-"
+
+
+def panel_tab(s: Server) -> str:
+    if s.status == "live":
+        return s.tab or s.tab_id or "?"
+    return "(pane gone)" if s.status == "orphan" else "-"
+
+
+def panel_cells(s: Server, widths: List[int], level: str = "short") -> List[Tuple[str, int]]:
+    import curses
+    orphan = cp(C_YELLOW) if s.status == "orphan" else 0
+    return [
+        (s.name, curses.A_BOLD),
+        (s.cmd if level == "full" else short_cmd(s.cmd), curses.A_DIM),
+        (fit_ports(s.ports, widths[2]),
+         curses.A_BOLD | (cp(C_RED) if s.exposure == "any" else 0)),
+        (str(s.pid), 0),
+        (panel_space(s), orphan or (cp(C_GREEN) if s.status == "live" else curses.A_DIM)),
+        (panel_tab(s), orphan or (0 if s.status == "live" else curses.A_DIM)),
+        (tilde(s.cwd), curses.A_DIM),
+    ]
+
+
 def panel_ui(stdscr) -> None:
     import curses
     init_colors()
     stdscr.timeout(250)
     stdscr.keypad(True)
     set_title("Servers")
-    scanner = Scanner(include_external=False)
+    # Always scan everything (the filters need counts for every origin); the filter
+    # decides what is shown.
+    scanner = Scanner(include_external=True)
     scanner.start()
     conf = Confirm()
     sel = 0
     top = 0
+    level, expanded = "short", False
+    flt = FILTERS.index("herdr")
     while True:
-        servers = scanner.servers or []
+        everything = scanner.servers or []
+        counts = {f: sum(1 for s in everything if panel_match(s, f)) for f in FILTERS}
+        servers = [s for s in everything if panel_match(s, FILTERS[flt])]
         sel = max(0, min(sel, len(servers) - 1))
         stdscr.erase()
-        h, w = stdscr.getmaxyx()
-        live = sum(1 for s in servers if s.status == "live")
-        orph = sum(1 for s in servers if s.status == "orphan")
-        head = f"herdr-servers  {live} live  {orph} orphan"
-        if scanner.include_external:
-            head += "  (all)"
+        win = content_area(stdscr)
+        h, w = win.getmaxyx()
+        x = draw_filter_tabs(win, flt, counts)
+        state = f"process: {level}" + ("  ·  expanded" if expanded else "")
         if scanner.servers is None:
-            head += "  scanning…"
-        put(stdscr, 0, 0, head, curses.A_BOLD)
+            state = "scanning…  " + state
+        put(win, 0, x + 2, state, curses.A_DIM)
+        cfg_err = load_config().error
+        if cfg_err:
+            put(win, 0, x + len(state) + 4, "config error: run `herdr_servers.py config`",
+                cp(C_RED))
+        widths = panel_widths(servers, w, level)
+        shown = [(name, kind, cw) for (name, kind), cw in zip(PANEL_COLS, widths) if cw]
+        head_y = 3
+        hx = 0
+        for name, _, cw in shown:
+            put(win, head_y, hx, name, curses.A_BOLD | curses.A_UNDERLINE)
+            hx += cw + PANEL_GAP
+        # Display lines: each server's row, plus the expanded block under the selection.
         lines: List[Tuple[str, object]] = []
-        group = None
-        port_w = max([len(" ".join(f":{p}" for p in s.ports)) for s in servers] or [4])
-        port_w = min(port_w, max(8, w // 3))
-        for i, s in enumerate(servers):
-            g = (s.workspace or s.workspace_id or "?") if s.status == "live" else \
-                ("⚠ orphans" if s.status == "orphan" else "· not from herdr")
-            if g != group:
-                group = g
-                lines.append(("group", g))
+        for i, srv in enumerate(servers):
             lines.append(("row", i))
-            lines.append(("sub", i))
-            if i == sel:
-                lines.append(("pid", i))
-                lines.append(("cmd", i))
-        body_h = max(1, h - 3)
-        sel_idx = [k for k, (t, v) in enumerate(lines) if v == sel and t != "group"]
+            if expanded and i == sel:
+                lines.extend(("detail", d) for d in panel_detail_lines(srv))
+        detail_h = 3 if servers and not expanded else 0  # rule + two lines
+        body_y = head_y + 1
+        body_h = max(1, h - body_y - FOOTER_ROWS - 1 - detail_h)
+        # Keep the selected row and its expanded block on screen; the row wins if both
+        # can't fit.
+        sel_idx = [k for k, (t, v) in enumerate(lines) if t == "detail" or v == sel]
         if sel_idx:
-            if sel_idx[0] < top:
-                top = max(0, sel_idx[0] - 1)
-            if sel_idx[-1] >= top + body_h:
-                top = sel_idx[-1] - body_h + 1
-        for row, (kind, v) in enumerate(lines[top:top + body_h]):
-            y = 2 + row
-            if kind == "group":
-                color = C_YELLOW if v == "⚠ orphans" else (0 if v.startswith("·") else C_GREEN)
-                put(stdscr, y, 0, v, (cp(color) if color else curses.A_DIM) | curses.A_BOLD)
+            first, last = sel_idx[0], sel_idx[-1]
+            if first < top:
+                top = first
+            if last >= top + body_h:
+                top = min(first, last - body_h + 1)
+        top = max(0, min(top, max(0, len(lines) - body_h)))
+        for i, (kind, v) in enumerate(lines[top:top + body_h]):
+            y = body_y + i
+            if kind == "detail":
+                text, tone = v
+                put(win, y, 2, text, cp(C_YELLOW) if tone == "warn" else curses.A_DIM)
                 continue
-            s = servers[v]
-            if kind == "row":
-                mark = "›" if v == sel else " "
-                attr = curses.A_REVERSE if v == sel else 0
-                put(stdscr, y, 0, mark, curses.A_BOLD)
-                pl = " ".join(f":{p}" for p in s.ports)
-                pattr = curses.A_BOLD | (cp(C_RED) if s.exposure == "any" else 0)
-                put(stdscr, y, 2, pl, pattr | attr)
-                put(stdscr, y, 3 + port_w, f" {s.name}  ", attr)
-                put(stdscr, y, 3 + port_w + len(s.name) + 3, fmt_uptime(s.uptime),
-                    curses.A_DIM)
-            elif kind == "sub":
-                if s.status == "live":
-                    txt = f"{s.tab} › {s.pane}"
-                    if s.spawned_by and s.spawned_by != s.pane_agent:
-                        txt += f"  [bg {s.spawned_by}]"
-                    elif s.pane_agent:
-                        txt += f"  [{s.pane_agent}]"
-                else:
-                    txt = s.note or tilde(s.cwd)
-                put(stdscr, y, 4, txt, curses.A_DIM)
-            elif kind == "pid":
-                put(stdscr, y, 4, f"pid {s.pid}  {tilde(s.cwd)}", curses.A_DIM)
-            elif kind == "cmd":
-                put(stdscr, y, 4, s.cmd, curses.A_DIM)
+            srv = servers[v]
+            base = curses.A_REVERSE if v == sel else 0
+            if base:
+                put(win, y, 0, " " * w, base)
+            cx = 0
+            cells = [c for c, cw in zip(panel_cells(srv, widths, level), widths) if cw]
+            for (text, attr), (_, col, cw) in zip(cells, shown):
+                if len(text) > cw:  # paths keep their tail, everything else its head
+                    text = "…" + text[-(cw - 1):] if col == "path" else text[:cw]
+                put(win, y, cx, text, attr | base)
+                cx += cw + PANEL_GAP
+        if detail_h:
+            srv = servers[sel]
+            dy = h - FOOTER_ROWS - 1 - detail_h  # one blank row above the footer
+            put(win, dy, 0, "─" * w, curses.A_DIM)
+            put(win, dy + 1, 0, srv.cmd, curses.A_DIM)
+            put(win, dy + 2, 0, srv.note or srv.why or tilde(srv.cwd),
+                cp(C_YELLOW) if srv.status == "orphan" else curses.A_DIM)
         if scanner.servers is not None and not servers:
-            put(stdscr, 2, 2, "no servers from herdr panes" +
-                ("" if scanner.include_external else "  (a: show all listeners)"),
+            put(win, body_y, 0, f"nothing in '{FILTERS[flt]}'  (←/→ other tabs)",
                 curses.A_DIM)
-        text, attr = conf.footer("j/k move  ⏎ focus  t tree  x/X kill  a all  r refresh"
-                                 "  q quit")
-        put(stdscr, h - 1, 0, text, attr)
+        draw_footer(win, conf, [
+            ("j/k", "move"), ("←/→", "tabs"), ("⏎", "focus pane"),
+            ("d", "cycle process detail"), ("D", "collapse row" if expanded else "expand row"),
+            ("t", "process tree"), ("x", "stop"), ("X", "force kill"), ("r", "refresh"),
+            ("q", "close")])
         stdscr.refresh()
         ch = stdscr.getch()
         if ch == -1 or conf.handle(ch):
@@ -1343,11 +1700,16 @@ def panel_ui(stdscr) -> None:
             sel = min(len(servers) - 1, sel + 1)
         elif ch in (ord("k"), curses.KEY_UP):
             sel = max(0, sel - 1)
-        elif ch == ord("a"):
-            scanner.include_external = not scanner.include_external
-            scanner.refresh()
-            conf.say("showing all listeners" if scanner.include_external
-                     else "herdr servers only")
+        elif ch == ord("d"):
+            level = PROC_LEVELS[(PROC_LEVELS.index(level) + 1) % len(PROC_LEVELS)]
+        elif ch == ord("D"):
+            expanded = not expanded
+        elif ch in (curses.KEY_RIGHT, ord("l"), 9, ord("a")):
+            flt, sel, top = (flt + 1) % len(FILTERS), 0, 0
+        elif ch in (curses.KEY_LEFT, ord("h"), curses.KEY_BTAB, ord("A")):
+            flt, sel, top = (flt - 1) % len(FILTERS), 0, 0
+        elif ord("1") <= ch <= ord("0") + len(FILTERS):
+            flt, sel, top = ch - ord("1"), 0, 0
         elif ch == ord("r"):
             scanner.refresh()
             conf.say("refreshing")
@@ -1368,14 +1730,25 @@ def panel_ui(stdscr) -> None:
 FILTERS = ("useful", "herdr", "orphans", "all")
 
 
-def filter_match(origin: str, flt: str) -> bool:
+def filter_match(s: "Server", flt: str) -> bool:
+    origin = s.origin
     if flt == "useful":
-        return origin in USEFUL
+        return useful_verdict(s)[0]
     if flt == "herdr":
         return origin in ("herdr", "orphan")
     if flt == "orphans":
         return origin == "orphan"
     return True
+
+
+def panel_match(s: "Server", flt: str) -> bool:
+    """The Servers panel filters herdr/orphans by where a server runs (its pane), not by
+    what it is: a Docker forwarder started from a pane still belongs to that pane."""
+    if flt == "herdr":  # an agent's own internal port is not a server it started
+        return s.status in ("live", "orphan") and s.origin != "agent"
+    if flt == "orphans":
+        return s.status == "orphan"
+    return filter_match(s, flt)
 
 
 def port_rows(servers: List[Server], docker: Dict[int, Tuple[str, str]]) -> List[dict]:
@@ -1432,33 +1805,30 @@ def machine_ui(stdscr) -> None:
         if query:
             q = query.lower()
             allrows = [r for r in allrows if q in row_haystack(r)]
-        counts = {f: sum(1 for r in allrows if filter_match(r["s"].origin, f))
+        counts = {f: sum(1 for r in allrows if filter_match(r["s"], f))
                   for f in FILTERS}
         ws_order = {wid: i for i, wid in enumerate(scanner.snap.ws_order)}
-        rows = sort_rows([r for r in allrows if filter_match(r["s"].origin, FILTERS[flt])],
+        rows = sort_rows([r for r in allrows if filter_match(r["s"], FILTERS[flt])],
                          sort_mode, ws_order)
         sel = max(0, min(sel, len(rows) - 1))
         stdscr.erase()
-        h, w = stdscr.getmaxyx()
-        x = 0
-        for i, f in enumerate(FILTERS):
-            label = f" {f} {counts[f]} "
-            put(stdscr, 0, x, label, curses.A_REVERSE | curses.A_BOLD if i == flt else 0)
-            x += len(label) + 1
+        win = content_area(stdscr)
+        h, w = win.getmaxyx()
+        x = draw_filter_tabs(win, flt, counts)
         ago = f"{int(time.time() - scanner.at)}s ago" if scanner.at else "scanning…"
-        put(stdscr, 0, x + 1, f"sort:{sort_mode}  {ago}", curses.A_DIM)
-        y = 1
+        put(win, 0, x + 2, f"sort: {sort_mode}  ·  {ago}", curses.A_DIM)
+        y = 3
         if searching or query:
-            put(stdscr, y, 0, f"/{query}" + ("▏" if searching else ""), curses.A_BOLD)
+            put(win, y, 0, f"/{query}" + ("▏" if searching else ""), curses.A_BOLD)
             y += 1
         hx = 0
         for name, cw in cols:
-            put(stdscr, y, hx, name, curses.A_BOLD | curses.A_UNDERLINE)
+            put(win, y, hx, name, curses.A_BOLD | curses.A_UNDERLINE)
             hx += cw + 1
-        put(stdscr, y, hx, "CWD / CONTAINER", curses.A_BOLD | curses.A_UNDERLINE)
+        put(win, y, hx, "CWD / CONTAINER", curses.A_BOLD | curses.A_UNDERLINE)
         y += 1
         detail_h = 6 if details else 0
-        body_h = max(1, h - y - 1 - detail_h)
+        body_h = max(1, h - y - FOOTER_ROWS - detail_h)
         if sel < top:
             top = sel
         if sel >= top + body_h:
@@ -1481,41 +1851,45 @@ def machine_ui(stdscr) -> None:
                 (fmt_uptime(s.uptime), curses.A_DIM),
             ]
             if base:
-                put(stdscr, y + i, 0, " " * (w - 1), base)
+                put(win, y + i, 0, " " * w, base)
             cx = 0
             for (text, attr), (_, cw) in zip(cells, cols):
-                put(stdscr, y + i, cx, text[:cw], attr | base)
+                put(win, y + i, cx, text[:cw], attr | base)
                 cx += cw + 1
-            put(stdscr, y + i, cx, r["container"] or tilde(s.cwd), curses.A_DIM | base)
+            put(win, y + i, cx, r["container"] or tilde(s.cwd), curses.A_DIM | base)
         if scanner.servers is not None and not rows:
-            put(stdscr, y, 2, "nothing matches", curses.A_DIM)
+            put(win, y, 2, "nothing matches", curses.A_DIM)
         if details and rows:
             r = rows[sel]
             s = r["s"]
-            dy = h - 1 - detail_h
-            put(stdscr, dy, 0, "─" * (w - 1), curses.A_DIM)
-            put(stdscr, dy + 1, 0, f"http://localhost:{r['port']}", curses.A_BOLD)
-            put(stdscr, dy + 1, len(f"http://localhost:{r['port']}") + 2,
-                f"{s.origin}: {s.why}", cp(ORIGIN_COLOR.get(s.origin, 0)))
+            dy = h - FOOTER_ROWS - detail_h
+            put(win, dy, 0, "─" * w, curses.A_DIM)
+            put(win, dy + 1, 0, f"http://localhost:{r['port']}", curses.A_BOLD)
+            why = f"{s.origin}: {s.why}"
+            verdict = useful_verdict(s)[1]
+            if verdict.startswith("config"):
+                why += f"  [{verdict}]"
+            put(win, dy + 1, len(f"http://localhost:{r['port']}") + 2, why,
+                cp(ORIGIN_COLOR.get(s.origin, 0)))
             if s.status == "live":
                 where = f"where {s.workspace} › {s.tab} › {s.pane} [{s.pane_id}]"
             else:
                 where = f"where {s.note or '-'}"
             if s.spawned_by:
                 where += f"  [bg {s.spawned_by}]"
-            put(stdscr, dy + 2, 0, where)
-            put(stdscr, dy + 3, 0, f"cmd   {s.cmd}", curses.A_DIM)
+            put(win, dy + 2, 0, where)
+            put(win, dy + 3, 0, f"cmd   {s.cmd}", curses.A_DIM)
             cwd = f"cwd   {tilde(s.cwd)}"
             if r["container"]:
                 cwd += f"   container {r['container']}"
-            put(stdscr, dy + 4, 0, cwd, curses.A_DIM)
-            put(stdscr, dy + 5, 0, "chain " + " <- ".join(s.chain), curses.A_DIM)
-        help_text = ("/ search  h/l filter  ⏎ focus  o open  c copy  t tree  x/X kill"
-                     "  s sort  v details  q quit")
+            put(win, dy + 4, 0, cwd, curses.A_DIM)
+            put(win, dy + 5, 0, "chain " + " <- ".join(s.chain), curses.A_DIM)
+        keys = [("/", "search"), ("←/→", "tabs"), ("⏎", "focus pane"), ("o", "open in browser"),
+                ("c", "copy URL"), ("t", "process tree"), ("x", "stop"), ("X", "force kill"),
+                ("s", "sort"), ("v", "details"), ("q", "close")]
         if searching:
-            help_text = "type to filter  ⏎ keep  esc clear"
-        text, attr = conf.footer(help_text)
-        put(stdscr, h - 1, 0, text, attr)
+            keys = [("type", "to filter"), ("⏎", "keep"), ("esc", "clear")]
+        draw_footer(win, conf, keys)
         stdscr.refresh()
         ch = stdscr.getch()
         if ch == -1 or conf.handle(ch):
@@ -1654,6 +2028,29 @@ def cmd_list(args) -> int:
     return 0
 
 
+def cmd_config(args) -> int:
+    path = config_path()
+    if args.init:
+        if os.path.exists(path):
+            print(f"{path} already exists", file=sys.stderr)
+            return 1
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(CONFIG_TEMPLATE)
+        print(f"wrote {path}")
+        return 0
+    cfg = load_config()
+    print(f"config   {path}" + ("" if cfg.exists else "  (not found: defaults; --init writes one)"))
+    if cfg.error:
+        print(f"error    {cfg.error}")
+    print(f"origins  {' '.join(cfg.origins)}")
+    for key in ("always", "never"):
+        items = sorted(getattr(cfg, f"{key}_names")) + \
+            [str(p) for p in sorted(getattr(cfg, f"{key}_ports"))]
+        print(f"{key:<8} {' '.join(items) or '-'}")
+    return 1 if cfg.error else 0
+
+
 def find_view_pane(title: str) -> Optional[str]:
     data = herdr("pane", "list")
     panes = []
@@ -1711,6 +2108,9 @@ def cmd_kill(args) -> int:
     why = kill_refusal(match.pid, match.cmd)
     if why:
         print(why, file=sys.stderr)
+        container = LAST.get("docker", {}).get(n)
+        if is_vm_forwarder(match.cmd) and container:
+            print(f"to stop just :{n}, run: docker stop {container[0]}", file=sys.stderr)
         return 1
     print(signal_pid(match.pid, signal.SIGKILL if args.hard else signal.SIGTERM),
           f"({match.name} {' '.join(':' + str(p) for p in match.ports)})")
@@ -1737,6 +2137,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--entrypoint", default="panel", choices=["panel", "machine"])
     p.add_argument("--width", default="94%")
     p.add_argument("--height", default="85%")
+    p = sub.add_parser("config", help="show the config, or write a starter one")
+    p.add_argument("--init", action="store_true", help="write a commented config.toml")
     p = sub.add_parser("kill", help="kill by port or pid")
     p.add_argument("target")
     p.add_argument("-9", dest="hard", action="store_true", help="SIGKILL")
@@ -1745,7 +2147,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         argv.insert(0, "list")  # `list` is the default subcommand
     args = ap.parse_args(argv)
     handlers = {"list": cmd_list, "ui": cmd_ui, "watch": cmd_watch, "ensure": cmd_ensure,
-                "stop": cmd_stop, "open": cmd_open, "kill": cmd_kill}
+                "stop": cmd_stop, "open": cmd_open, "kill": cmd_kill,
+                "config": cmd_config}
     return handlers[args.sub](args)
 
 

@@ -1,5 +1,7 @@
 """Unit tests for the pure parts of herdr_servers (parsing, attribution, classification,
 tokens, lock). They use fixed sample output and never inspect the live system."""
+import contextlib
+import io
 import os
 import signal
 import sys
@@ -284,6 +286,160 @@ class Watcher(unittest.TestCase):
         self.assertFalse(hs.watcher_running())
 
 
+class PanelTable(unittest.TestCase):
+    def srv(self, **kw):
+        base = dict(pid=123, ports=[3000], name="node", cmd="node x", cwd=hs.HOME + "/p",
+                    uptime="01:00")
+        base.update(kw)
+        return hs.Server(**base)
+
+    def test_short_cmd(self):
+        self.assertEqual(hs.short_cmd("/usr/local/bin/node /a/b/node_modules/.bin/vite --port 5173"),
+                         "…/node …/vite --port 5173")
+        self.assertEqual(hs.short_cmd("bun --watch server/index.ts"), "bun --watch server/index.ts")
+
+    def test_space_and_tab(self):
+        live = self.srv(status="live", workspace="generic", tab="main")
+        orphan = self.srv(status="orphan", workspace="generic")
+        ext = self.srv()
+        self.assertEqual((hs.panel_space(live), hs.panel_tab(live)), ("generic", "main"))
+        self.assertEqual((hs.panel_space(orphan), hs.panel_tab(orphan)),
+                         ("⚠ generic", "(pane gone)"))
+        self.assertEqual((hs.panel_space(ext), hs.panel_tab(ext)), ("-", "-"))
+        ext.origin = "docker"
+        self.assertEqual(hs.panel_space(ext), "(docker)")
+
+    def test_widths_fill_the_screen(self):
+        servers = [self.srv(status="live", workspace="generic", tab="main")]
+        for w in (80, 120, 200):
+            widths = hs.panel_widths(servers, w)
+            self.assertEqual(len(widths), len(hs.PANEL_COLS))
+            self.assertEqual(sum(widths) + hs.PANEL_GAP * (len(widths) - 1), w)
+
+
+    def test_panel_filters_use_pane_status(self):
+        docker_in_pane = self.srv(status="live", origin="docker")
+        self.assertTrue(hs.panel_match(docker_in_pane, "herdr"))
+        self.assertTrue(hs.panel_match(docker_in_pane, "useful"))
+        self.assertFalse(hs.panel_match(docker_in_pane, "orphans"))
+        agent = self.srv(origin="agent")
+        self.assertFalse(hs.panel_match(agent, "useful"))
+        self.assertTrue(hs.panel_match(agent, "all"))
+
+    def test_panel_herdr_filter_skips_agent_ports(self):
+        self.assertFalse(hs.panel_match(self.srv(status="live", origin="agent"), "herdr"))
+
+    def test_vm_forwarder(self):
+        self.assertTrue(hs.is_vm_forwarder(
+            "/Applications/Docker.app/Contents/MacOS/com.docker.backend services"))
+        self.assertTrue(hs.is_vm_forwarder("/opt/homebrew/bin/colima start"))
+        self.assertFalse(hs.is_vm_forwarder("node /Users/me/dev/lima-app/server.js"))
+
+    def test_never_signal_container_runtime(self):
+        for cmd in ("/Applications/Docker.app/Contents/MacOS/com.docker.backend services",
+                    "/Applications/OrbStack.app/Contents/MacOS/OrbStack",
+                    "/opt/homebrew/bin/colima daemon"):
+            self.assertIn("container runtime", hs.kill_refusal(4242, cmd))
+        self.assertEqual(hs.kill_refusal(4242, "node /Users/me/dev/lima-app/server.js"), "")
+
+    def test_name_level_drops_process_column(self):
+        servers = [self.srv(status="live", workspace="generic", tab="main")]
+        widths = hs.panel_widths(servers, 120, "name")
+        self.assertEqual(widths[1], 0)
+        shown = [cw for cw in widths if cw]
+        self.assertEqual(sum(shown) + hs.PANEL_GAP * (len(shown) - 1), 120)
+        self.assertGreater(hs.panel_widths(servers, 120, "full")[1],
+                           hs.panel_widths(servers, 120, "short")[1])
+
+    def test_detail_lines(self):
+        live = self.srv(status="live", workspace="generic", tab="main", pane="dev",
+                        pane_agent="claude", chain=["zsh(10)"], origin="herdr", why="w")
+        text = [t for t, _ in hs.panel_detail_lines(live)]
+        self.assertIn("chain  node(123) ← zsh(10)", text)
+        self.assertIn("pane   generic › main › dev  [claude]", text)
+        orphan = self.srv(status="orphan", note="pane p1 is gone", origin="orphan", why="x")
+        self.assertIn(("note   pane p1 is gone", "warn"), hs.panel_detail_lines(orphan))
+
+
+class ConfigTests(unittest.TestCase):
+    SAMPLE = """
+# comment
+[useful]
+origins = ["herdr", "dev"]   # trailing comment
+always = [
+  "Ollama",   # names are case-insensitive
+  11434,
+]
+never = ["spotify", 7000]
+"""
+
+    def srv(self, **kw):
+        base = dict(pid=1, ports=[3000], name="node", cmd="node x", cwd="/p", uptime="01:00",
+                    origin="dev")
+        base.update(kw)
+        return hs.Server(**base)
+
+    def test_mini_toml_matches_tomllib(self):
+        self.assertEqual(hs.mini_toml(self.SAMPLE), tomllib.loads(self.SAMPLE))
+        self.assertEqual(hs.mini_toml(hs.CONFIG_TEMPLATE), tomllib.loads(hs.CONFIG_TEMPLATE))
+        self.assertEqual(hs.mini_toml('[useful]\nalways = ["a#b"]'), {"useful": {"always": ["a#b"]}})
+        with self.assertRaises(ValueError):
+            hs.mini_toml("[useful]\nalways = [1, 2")
+
+    def test_defaults_without_file(self):
+        cfg = hs.Config()
+        self.assertEqual(hs.useful_verdict(self.srv(origin="dev"), cfg)[0], True)
+        self.assertEqual(hs.useful_verdict(self.srv(origin="app"), cfg)[0], False)
+
+    def test_verdict_precedence(self):
+        cfg = hs.config_from(tomllib.loads(self.SAMPLE))
+        self.assertEqual(cfg.error, "")
+        v = hs.useful_verdict
+        self.assertEqual(v(self.srv(origin="service"), cfg)[0], False)  # not in origins
+        self.assertEqual(v(self.srv(name="ollama", origin="app"), cfg),
+                         (True, "config always: ollama"))
+        self.assertEqual(v(self.srv(ports=[11434], origin="app"), cfg),
+                         (True, "config always: port 11434"))
+        self.assertEqual(v(self.srv(name="Spotify", origin="dev"), cfg),
+                         (False, "config never: Spotify"))
+        # never beats always
+        self.assertEqual(v(self.srv(name="ollama", ports=[7000]), cfg)[0], False)
+
+    def test_bad_config_reports_and_keeps_valid_parts(self):
+        cfg = hs.config_from({"useful": {"origins": ["dev", "nope"], "always": [1.5],
+                                         "colour": 1}, "extra": {}})
+        self.assertIn("unknown ['nope']", cfg.error)
+        self.assertIn("useful.colour", cfg.error)
+        self.assertIn("[extra]", cfg.error)
+        self.assertIn("useful.always", cfg.error)
+        self.assertEqual(cfg.origins, ("dev",))
+
+    def test_load_config_from_plugin_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+            os.environ["HERDR_PLUGIN_CONFIG_DIR"] = d
+            hs._CONFIG.update(key=None, checked=0.0)
+            try:
+                self.assertFalse(hs.load_config().exists)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(hs.main(["config", "--init"]), 0)
+                hs._CONFIG["checked"] = 0.0
+                cfg = hs.load_config()
+                self.assertTrue(cfg.exists)
+                self.assertEqual(cfg.error, "")
+                self.assertEqual(cfg.origins, hs.USEFUL)
+                with open(hs.config_path(), "w") as f:
+                    f.write("[useful]\norigins = [")
+                hs._CONFIG["checked"] = 0.0
+                self.assertIn("can't read config", hs.load_config().error)
+            finally:
+                if old is None:
+                    os.environ.pop("HERDR_PLUGIN_CONFIG_DIR", None)
+                else:
+                    os.environ["HERDR_PLUGIN_CONFIG_DIR"] = old
+                hs._CONFIG.update(key=None, checked=0.0)
+
+
 class Manifest(unittest.TestCase):
     def test_manifest(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "herdr-plugin.toml")
@@ -291,7 +447,7 @@ class Manifest(unittest.TestCase):
             m = tomllib.load(f)
         self.assertEqual({a["id"] for a in m["actions"]},
                          {"open", "popup", "machine", "start-watcher", "stop-watcher"})
-        self.assertEqual({e["event"] for e in m["events"]},
+        self.assertEqual({e["on"] for e in m["events"]},
                          {"workspace.focused", "tab.focused", "pane.created",
                           "pane.agent_detected"})
         for p in m["panes"]:

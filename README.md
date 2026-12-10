@@ -13,6 +13,8 @@ agents leave running:
 Single Python file, standard library only. Needs Python 3.9+, `lsof`, `ps` and Herdr 0.9.0+.
 Works on macOS and Linux.
 
+![Servers popup: listening ports by space and tab, with filter tabs and key hints](docs/servers-popup.png)
+
 ## Install
 
 ```bash
